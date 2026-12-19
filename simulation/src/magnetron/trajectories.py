@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+from importlib.resources import files
+from pathlib import Path
 from typing import Callable
 
 import numpy as np
@@ -69,23 +71,34 @@ class CrossSectionTable:
 
 
 @dataclass
+class ExcitationChannel:
+    name: str
+    threshold_ev: float
+    cross_section: CrossSectionTable
+
+
+@dataclass
 class ArgonCollisionData:
     elastic: CrossSectionTable
-    excitation: CrossSectionTable
+    excitations: list[ExcitationChannel]
     ionization: CrossSectionTable
-    excitation_threshold_ev: float = 11.55
-    ionization_threshold_ev: float = 15.76
+    ionization_threshold_ev: float
     total_energy_ev: np.ndarray = field(init=False, repr=False)
     total_sigma_m2: np.ndarray = field(init=False, repr=False)
 
     def __post_init__(self):
+        if not self.excitations:
+            raise ValueError("At least one argon excitation channel is required.")
         self.total_energy_ev = np.unique(
             np.concatenate(
                 (
                     self.elastic.energy_ev,
-                    self.excitation.energy_ev,
+                    *[channel.cross_section.energy_ev for channel in self.excitations],
                     self.ionization.energy_ev,
-                    [self.excitation_threshold_ev, self.ionization_threshold_ev],
+                    [
+                        *[channel.threshold_ev for channel in self.excitations],
+                        self.ionization_threshold_ev,
+                    ],
                 )
             )
         )
@@ -96,13 +109,6 @@ class ArgonCollisionData:
             left=0.0,
             right=0.0,
         )
-        excitation = np.interp(
-            self.total_energy_ev,
-            self.excitation.energy_ev,
-            self.excitation.sigma_m2,
-            left=0.0,
-            right=0.0,
-        )
         ionization = np.interp(
             self.total_energy_ev,
             self.ionization.energy_ev,
@@ -110,25 +116,37 @@ class ArgonCollisionData:
             left=0.0,
             right=0.0,
         )
-        self.total_sigma_m2 += np.where(
-            self.total_energy_ev >= self.excitation_threshold_ev, excitation, 0.0
-        )
+        for channel in self.excitations:
+            excitation = np.interp(
+                self.total_energy_ev,
+                channel.cross_section.energy_ev,
+                channel.cross_section.sigma_m2,
+                left=0.0,
+                right=0.0,
+            )
+            self.total_sigma_m2 += np.where(
+                self.total_energy_ev >= channel.threshold_ev, excitation, 0.0
+            )
         self.total_sigma_m2 += np.where(
             self.total_energy_ev >= self.ionization_threshold_ev, ionization, 0.0
         )
 
     def cross_sections(self, energy_ev: float) -> np.ndarray:
-        elastic = self.elastic.get(energy_ev)
-
-        excitation = 0.0
-        if energy_ev >= self.excitation_threshold_ev:
-            excitation = self.excitation.get(energy_ev)
-
-        ionization = 0.0
-        if energy_ev >= self.ionization_threshold_ev:
-            ionization = self.ionization.get(energy_ev)
-
-        return np.array([elastic, excitation, ionization], dtype=float)
+        excitation_values = [
+            channel.cross_section.get(energy_ev)
+            if energy_ev >= channel.threshold_ev
+            else 0.0
+            for channel in self.excitations
+        ]
+        ionization = (
+            self.ionization.get(energy_ev)
+            if energy_ev >= self.ionization_threshold_ev
+            else 0.0
+        )
+        return np.asarray(
+            [self.elastic.get(energy_ev), *excitation_values, ionization],
+            dtype=float,
+        )
 
     def total_cross_section(self, energy_ev: float) -> float:
         return float(
@@ -142,161 +160,106 @@ class ArgonCollisionData:
         )
 
 
-def make_argon_collision_data() -> ArgonCollisionData:
-    scale = 1e-20
+def make_argon_collision_data(path: str | Path | None = None) -> ArgonCollisionData:
+    if path is None:
+        text = (
+            files("magnetron")
+            .joinpath("data")
+            .joinpath("argon_biagi_v7.1.txt")
+            .read_text()
+        )
+    else:
+        text = Path(path).read_text()
 
-    elastic = CrossSectionTable(
-        energy_ev=np.array(
-            [
-                0.0,
-                0.01,
-                0.1,
-                0.3,
-                0.5,
-                1.0,
-                2.0,
-                5.0,
-                10.0,
-                15.0,
-                20.0,
-                30.0,
-                50.0,
-                100.0,
-                200.0,
-                500.0,
-                1000.0,
-            ]
-        ),
-        sigma_m2=scale
-        * np.array(
-            [
-                6.0,
-                6.0,
-                3.0,
-                0.15,
-                0.8,
-                2.5,
-                4.0,
-                5.0,
-                4.5,
-                4.1,
-                3.7,
-                3.2,
-                2.7,
-                2.0,
-                1.5,
-                1.0,
-                0.7,
-            ]
-        ),
-    )
+    records = []
+    lines = text.splitlines()
+    process_types = {"ELASTIC", "EXCITATION", "IONIZATION"}
 
-    excitation = CrossSectionTable(
-        energy_ev=np.array(
-            [
-                0.0,
-                11.55,
-                11.62,
-                12.0,
-                14.0,
-                16.0,
-                18.0,
-                20.0,
-                25.0,
-                30.0,
-                35.0,
-                40.0,
-                45.0,
-                50.0,
-                60.0,
-                70.0,
-                80.0,
-                100.0,
-                200.0,
-                300.0,
-                500.0,
-                1000.0,
-            ]
-        ),
-        sigma_m2=scale
-        * np.array(
-            [
-                0.0,
-                0.0,
-                0.001,
-                0.003,
-                0.035,
-                0.097,
-                0.175,
-                0.256,
-                0.428,
-                0.542,
-                0.615,
-                0.658,
-                0.683,
-                0.696,
-                0.700,
-                0.689,
-                0.670,
-                0.627,
-                0.454,
-                0.357,
-                0.254,
-                0.154,
-            ]
-        ),
-    )
+    def first_number(value: str) -> float:
+        for token in value.replace("=", " ").split():
+            try:
+                return float(token)
+            except ValueError:
+                continue
+        raise ValueError(f"Missing numeric process parameter: {value!r}")
 
-    ionization = CrossSectionTable(
-        energy_ev=np.array(
-            [
-                0.0,
-                15.76,
-                16.0,
-                18.0,
-                20.0,
-                25.0,
-                30.0,
-                40.0,
-                50.0,
-                75.0,
-                100.0,
-                150.0,
-                200.0,
-                300.0,
-                500.0,
-                1000.0,
-            ]
-        ),
-        sigma_m2=scale
-        * np.array(
-            [
-                0.0,
-                0.0,
-                0.03,
-                0.15,
-                0.40,
-                0.90,
-                1.50,
-                2.20,
-                2.50,
-                2.90,
-                3.00,
-                2.60,
-                2.30,
-                1.80,
-                1.30,
-                0.80,
-            ]
-        ),
-    )
+    index = 0
+    while index < len(lines):
+        process = lines[index].strip()
+        if process not in process_types:
+            index += 1
+            continue
 
+        if index + 2 >= len(lines):
+            raise ValueError("Incomplete LXCat process block.")
+
+        name = lines[index + 1].strip()
+        parameter = first_number(lines[index + 2])
+        table_start = next(
+            (
+                row_index
+                for row_index in range(index + 3, len(lines))
+                if lines[row_index].strip().startswith("-----")
+            ),
+            None,
+        )
+        if table_start is None:
+            raise ValueError(f"Missing data table for LXCat process {name!r}.")
+
+        energy_ev = []
+        sigma_m2 = []
+        table_end = None
+        for row_index in range(table_start + 1, len(lines)):
+            row = lines[row_index]
+            if row.strip().startswith("-----"):
+                table_end = row_index
+                break
+            values = row.split()
+            if len(values) < 2:
+                continue
+            try:
+                energy_ev.append(float(values[0]))
+                sigma_m2.append(float(values[1]))
+            except ValueError:
+                continue
+        if table_end is None:
+            raise ValueError(f"Unterminated data table for LXCat process {name!r}.")
+
+        records.append(
+            (
+                process,
+                name,
+                parameter,
+                CrossSectionTable(np.asarray(energy_ev), np.asarray(sigma_m2)),
+            )
+        )
+        index = table_end + 1
+
+    elastic_records = [record for record in records if record[0] == "ELASTIC"]
+    ionization_records = [record for record in records if record[0] == "IONIZATION"]
+    excitation_records = [record for record in records if record[0] == "EXCITATION"]
+    if len(elastic_records) != 1 or len(ionization_records) != 1:
+        raise ValueError(
+            "LXCat argon data must contain exactly one elastic and one ionization process."
+        )
+    if not excitation_records:
+        raise ValueError("LXCat argon data contain no excitation processes.")
+
+    elastic = elastic_records[0][3]
+    excitations = [
+        ExcitationChannel(
+            name=name,
+            threshold_ev=threshold_ev,
+            cross_section=cross_section,
+        )
+        for _, name, threshold_ev, cross_section in excitation_records
+    ]
+    _, _, ionization_threshold_ev, ionization = ionization_records[0]
     return ArgonCollisionData(
         elastic=elastic,
-        excitation=excitation,
+        excitations=excitations,
         ionization=ionization,
-        excitation_threshold_ev=11.55,
-        ionization_threshold_ev=15.76,
+        ionization_threshold_ev=ionization_threshold_ev,
     )
 
 
@@ -315,6 +278,7 @@ class CollisionEvent:
     energy_before_ev: float
     energy_after_ev: float
     kind: str
+    process_name: str = ""
 
 
 @dataclass
@@ -372,7 +336,8 @@ class ElectronTrajectory:
 
         if collision_data is not None:
             collision_data.elastic.validate()
-            collision_data.excitation.validate()
+            for channel in collision_data.excitations:
+                channel.cross_section.validate()
             collision_data.ionization.validate()
 
     def _inside(self, x: float, y: float) -> bool:
@@ -445,30 +410,6 @@ class ElectronTrajectory:
             ]
         )
 
-    def _scatter_direction(self, velocity: np.ndarray) -> np.ndarray:
-        speed = np.linalg.norm(velocity)
-        if speed == 0.0:
-            return self._random_direction()
-
-        direction = velocity / speed
-        reference = (
-            np.array([0.0, 0.0, 1.0])
-            if abs(direction[2]) < 0.9
-            else np.array([1.0, 0.0, 0.0])
-        )
-
-        e1 = np.cross(direction, reference)
-        e1 /= np.linalg.norm(e1)
-        e2 = np.cross(direction, e1)
-
-        theta = np.deg2rad(20.0) * self.rng.random()
-        phi = self.rng.uniform(0.0, 2.0 * np.pi)
-
-        new_direction = np.cos(theta) * direction + np.sin(theta) * (
-            np.cos(phi) * e1 + np.sin(phi) * e2
-        )
-        return new_direction / np.linalg.norm(new_direction)
-
     @staticmethod
     def _velocity_from_energy(energy_ev: float, direction: np.ndarray) -> np.ndarray:
         energy_ev = max(0.0, energy_ev)
@@ -493,18 +434,20 @@ class ElectronTrajectory:
             return state
 
         probabilities = cross_sections / total
-        kind = self.rng.choice(
-            ["elastic", "excitation", "ionization"],
-            p=probabilities,
-        )
+        process_index = int(self.rng.choice(len(cross_sections), p=probabilities))
+        process_name = ""
 
-        if kind == "elastic":
+        if process_index == 0:
+            kind = "elastic"
+            process_name = "elastic"
             energy_after = energy_before
 
-        elif kind == "excitation":
+        elif process_index <= len(self.collision_data.excitations):
+            kind = "excitation"
+            channel = self.collision_data.excitations[process_index - 1]
+            process_name = channel.name
             energy_after = max(
-                0.0,
-                energy_before - self.collision_data.excitation_threshold_ev,
+                0.0, energy_before - channel.threshold_ev
             )
             products.append(
                 ParticleBirth(
@@ -516,6 +459,8 @@ class ElectronTrajectory:
             )
 
         else:
+            kind = "ionization"
+            process_name = "ionization"
             available_energy = max(
                 0.0,
                 energy_before - self.collision_data.ionization_threshold_ev,
@@ -544,7 +489,7 @@ class ElectronTrajectory:
                 )
             )
 
-        new_direction = self._scatter_direction(velocity)
+        new_direction = self._random_direction()
         state[2:5] = self._velocity_from_energy(energy_after, new_direction)
 
         collisions.append(
@@ -554,6 +499,7 @@ class ElectronTrajectory:
                 energy_before_ev=energy_before,
                 energy_after_ev=energy_after,
                 kind=str(kind),
+                process_name=process_name,
             )
         )
 

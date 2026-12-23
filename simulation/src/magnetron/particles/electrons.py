@@ -6,7 +6,6 @@ from math import isfinite
 from typing import Callable
 
 import numpy as np
-from scipy.integrate import solve_ivp
 
 from ..collisions import (
     ArgonCollisionData,
@@ -15,7 +14,7 @@ from ..collisions import (
     ParticleBirth,
     handle_collision,
 )
-from ..constants import ELECTRON_CHARGE_TO_MASS, ELECTRON_MASS, ELEMENTARY_CHARGE
+from .integrators import ElectronDynamics, boris, dop853
 
 
 @dataclass
@@ -72,35 +71,6 @@ class ElectronTrajectory:
 
         self.gas_density = gas.number_density() if gas is not None else None
 
-    def _inside(self, x: float, y: float) -> bool:
-        return self.inside_domain is None or bool(self.inside_domain(x, y))
-
-    def _rhs(self, time: float, state: np.ndarray) -> np.ndarray:
-        x, y, vx, vy, vz = state[:5]
-        derivative = np.empty_like(state)
-        derivative[0] = vx
-        derivative[1] = vy
-        if not self._inside(x, y):
-            derivative[2:] = 0.0
-            return derivative
-
-        ex, ey, ez = self.electric_field(x, y)
-        bx, by, bz = self.magnetic_field(x, y)
-        if not all(map(isfinite, (ex, ey, ez, bx, by, bz))):
-            raise ValueError(f"Non-finite field encountered at x={x}, y={y}.")
-
-        derivative[2] = ELECTRON_CHARGE_TO_MASS * (ex + vy * bz - vz * by)
-        derivative[3] = ELECTRON_CHARGE_TO_MASS * (ey + vz * bx - vx * bz)
-        derivative[4] = ELECTRON_CHARGE_TO_MASS * (ez + vx * by - vy * bx)
-
-        if self.collision_data is not None:
-            velocity = state[2:5]
-            speed = np.sqrt(np.dot(velocity, velocity))
-            energy_ev = 0.5 * ELECTRON_MASS * speed**2 / ELEMENTARY_CHARGE
-            sigma = self.collision_data.total_cross_section(energy_ev)
-            derivative[5] = self.gas_density * sigma * speed
-        return derivative
-
     def solve(
         self,
         initial_position,
@@ -108,6 +78,7 @@ class ElectronTrajectory:
         duration,
         *,
         max_step,
+        method="dop853",
         rtol=1e-8,
         atol=1e-10,
     ) -> TrajectoryResult:
@@ -121,24 +92,17 @@ class ElectronTrajectory:
 
         state = np.array([x0, y0, vx0, vy0, vz0], dtype=float)
 
-        if not self._inside(x0, y0):
+        method = method.lower()
+        if method not in ("dop853", "boris"):
+            raise ValueError("Method must be 'dop853' or 'boris'.")
+        if not np.isfinite(state).all():
+            raise ValueError("Initial state must be finite.")
+        dynamics = ElectronDynamics(
+            self.electric_field, self.magnetic_field, self.inside_domain,
+            self.collision_data, self.gas_density,
+        )
+        if not dynamics.inside(x0, y0):
             raise ValueError("Initial position is outside the simulation domain.")
-
-        def left_domain(time, event_state):
-            return 1.0 if self._inside(event_state[0], event_state[1]) else -1.0
-
-        left_domain.terminal = True
-        left_domain.direction = -1
-
-        def collision_reached(time, event_state):
-            return event_state[5] - collision_threshold
-
-        collision_reached.terminal = True
-        collision_reached.direction = 1
-
-        events = [left_domain] if self.inside_domain is not None else []
-        if self.collision_data is not None:
-            events.append(collision_reached)
 
         times = [np.array([0.0])]
         states = [state.reshape(5, 1)]
@@ -149,48 +113,39 @@ class ElectronTrajectory:
         evaluations = 0
 
         while current_time < duration:
-            initial = state
+            collision_threshold = None
             if self.collision_data is not None:
                 if np.linalg.norm(state[2:5]) < 1e3:
                     status = "thermalized"
                     break
                 collision_threshold = -np.log(max(self.rng.random(), np.finfo(float).tiny))
-                initial = np.append(state, 0.0)
 
-            solution = solve_ivp(
-                self._rhs,
-                (current_time, duration),
-                initial,
-                method="DOP853",
-                max_step=max_step,
-                rtol=rtol,
-                atol=atol,
-                events=events or None,
-            )
-            if not solution.success:
-                raise RuntimeError(solution.message)
+            args = (dynamics, state, current_time, duration, max_step, collision_threshold)
+            if method == "boris":
+                segment = boris(*args)
+            else:
+                segment = dop853(*args, rtol=rtol, atol=atol)
 
-            evaluations += solution.nfev
-            start = np.searchsorted(solution.t, current_time, side="right")
-            if start < solution.t.size:
-                times.append(solution.t[start:])
-                states.append(solution.y[:5, start:])
-            current_time = float(solution.t[-1])
-            if self.inside_domain is not None and solution.t_events[0].size:
-                status = "left_domain"
-                break
-            if solution.status == 0:
+            evaluations += segment.evaluations
+            start = np.searchsorted(segment.time, current_time, side="right")
+            if start < segment.time.size:
+                times.append(segment.time[start:])
+                states.append(segment.states[:, start:])
+            current_time = float(segment.time[-1])
+            status = segment.status
+            if status != "collision":
                 break
 
             state = handle_collision(
                 self.collision_data,
                 self.rng,
                 current_time,
-                solution.y[:5, -1],
+                segment.states[:, -1],
                 collisions,
                 products,
             )
             states[-1][:, -1] = state
+            status = "completed"
 
         messages = {
             "completed": "Trajectory reached the requested duration.",
@@ -217,6 +172,7 @@ class ElectronTrajectory:
         duration,
         *,
         max_step,
+        method="dop853",
         max_electrons=1000,
         rtol=1e-8,
         atol=1e-10,
@@ -252,6 +208,7 @@ class ElectronTrajectory:
                 velocity,
                 remaining_time,
                 max_step=max_step,
+                method=method,
                 rtol=rtol,
                 atol=atol,
             )

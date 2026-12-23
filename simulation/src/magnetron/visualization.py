@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
+from typing import TYPE_CHECKING
 from pathlib import Path
 
 import matplotlib.tri as mtri
@@ -8,9 +8,10 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
 import numpy as np
 from scipy.interpolate import griddata
-from .magnetostatic import SimulationResult
-from .electrostatic import ElectrostaticResult
-from dolfinx import plot as dolfinx_plot
+
+if TYPE_CHECKING:
+    from .magnetostatic import SimulationResult
+    from .electrostatic import ElectrostaticResult
 
 
 def _interpolate_field(
@@ -19,8 +20,6 @@ def _interpolate_field(
     x_grid: np.ndarray,
     y_grid: np.ndarray,
 ):
-    from dolfinx import fem
-
     V = function.function_space
     dof_coordinates = V.tabulate_dof_coordinates()[:, :2]
     values = function.x.array.real
@@ -122,6 +121,8 @@ def plot_electric_field(
     result: ElectrostaticResult,
     output_path: str | Path,
 ):
+    from dolfinx import plot as dolfinx_plot
+
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -228,3 +229,50 @@ def plot_electron_trajectories(
 
     plt.close(figure)
     return saved_path
+
+
+def plot_ionization(diagnostics, geometry, *, bins=(80, 60), bounds_m=None):
+    if bounds_m is None:
+        bounds_m = ((-0.04, 0.04), (-0.03, 0.03))
+    counts, x, y = diagnostics.ionization_map(bins, bounds_m)
+    x, y = x * 1e3, y * 1e3
+    width = geometry.target_diameter * 1e3
+    height = geometry.target_thickness * 1e3
+    figure, (axis, profile) = plt.subplots(
+        2, 1, figsize=(10, 8), sharex=True, height_ratios=(3, 1), layout="constrained"
+    )
+    image = axis.pcolormesh(
+        x, y, counts.T, cmap="inferno", vmin=0, vmax=max(1, counts.max())
+    )
+    figure.colorbar(image, ax=[axis, profile], label="Ionizations per bin")
+    axis.add_patch(Rectangle((-width / 2, 0), width, height, facecolor="silver"))
+    axis.text(0, height / 2, "Target", ha="center", va="center", clip_on=True)
+    axis.set_aspect("equal", adjustable="box")
+    axis.set_anchor("S")
+    axis.set(ylabel="y [mm]", title=f"Argon ionization · {int(counts.sum())} events in view")
+    profile.stairs(counts.sum(axis=1), x, fill=True, color="steelblue")
+    for edge in (-width / 2, width / 2):
+        profile.axvline(edge, linestyle="--", color="0.4", linewidth=1)
+    profile.set(xlim=(x[0], x[-1]), xlabel="x [mm]", ylabel="Ionizations")
+    profile.set_ylim(bottom=0, top=max(1, counts.sum(axis=1).max() * 1.1))
+    return figure
+
+
+def plot_eedf(diagnostics, *, bins=100, energy_range=None, threshold_ev=None):
+    density, edges = diagnostics.eedf(bins, energy_range)
+    figure, axis = plt.subplots(figsize=(10, 4), layout="constrained")
+    axis.stairs(density, edges, color="steelblue", fill=True, alpha=0.8)
+    if threshold_ev is not None and edges[0] <= threshold_ev <= edges[-1]:
+        axis.axvline(
+            threshold_ev, color="firebrick", linestyle="--",
+            label=f"Ionization threshold ({threshold_ev:g} eV)",
+        )
+        axis.legend()
+    if not density.any():
+        axis.text(0.5, 0.5, "No residence time in range", transform=axis.transAxes, ha="center")
+    axis.set(
+        title="Time-weighted electron energy distribution",
+        xlabel="Energy [eV]", ylabel="Probability density [1/eV]", xlim=(edges[0], edges[-1]),
+    )
+    axis.set_ylim(bottom=0)
+    return figure

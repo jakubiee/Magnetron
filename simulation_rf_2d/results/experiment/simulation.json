@@ -1,0 +1,16 @@
+{
+  "mesh": "../results/experiment/mesh.msh",
+  "parameters": {
+    "remanence": 2.0,
+    "mu_r_air": 1.0,
+    "mu_r_magnet": 1.05,
+    "mu_r_backing": 1.0,
+    "mu_0": 1.2566370614359173e-06
+  },
+  "fields": {
+    "A_z": "Magnetic vector potential [T m]",
+    "B_x": "Magnetic flux density x-component [T]",
+    "B_y": "Magnetic flux density y-component [T]",
+    "B_magnitude": "Magnetic flux density magnitude [T]"
+  }
+}
